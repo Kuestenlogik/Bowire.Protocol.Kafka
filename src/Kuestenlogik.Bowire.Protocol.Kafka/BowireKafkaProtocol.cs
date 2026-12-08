@@ -159,7 +159,7 @@ public sealed class BowireKafkaProtocol : IBowireProtocol, IBowireStreamSubscrib
         // "topic X has Avro schema Y" without a per-message round-trip.
         // Failure here is non-fatal — schemaless topics keep working.
         KafkaSchemaRegistry? registry = null;
-        Dictionary<string, (string? KeyDescription, string? ValueDescription)> schemaSummaries = new(StringComparer.Ordinal);
+        Dictionary<string, TopicSchemas> schemaSummaries = new(StringComparer.Ordinal);
         if (endpoint.Value.SchemaRegistryUrl is { Length: > 0 } srUrl)
         {
             try
@@ -170,9 +170,7 @@ public sealed class BowireKafkaProtocol : IBowireProtocol, IBowireStreamSubscrib
                     if (!showInternalServices && IsInternalTopic(topic.Topic)) continue;
                     var keySchema = await registry.TryGetLatestAsync(topic.Topic + "-key").ConfigureAwait(false);
                     var valueSchema = await registry.TryGetLatestAsync(topic.Topic + "-value").ConfigureAwait(false);
-                    schemaSummaries[topic.Topic] = (
-                        keySchema is null ? null : keySchema.SchemaType + " v" + keySchema.Version,
-                        valueSchema is null ? null : valueSchema.SchemaType + " v" + valueSchema.Version);
+                    schemaSummaries[topic.Topic] = new TopicSchemas(keySchema, valueSchema);
                 }
             }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
@@ -223,6 +221,7 @@ public sealed class BowireKafkaProtocol : IBowireProtocol, IBowireStreamSubscrib
         }
 
         var payload = jsonMessages.FirstOrDefault() ?? "{}";
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         var producerConfig = new ProducerConfig
         {
             BootstrapServers = endpoint.Value.BootstrapServers,
@@ -233,18 +232,30 @@ public sealed class BowireKafkaProtocol : IBowireProtocol, IBowireStreamSubscrib
         // (but key and partition) goes out as record headers (#93).
         var sanitisedMetadata = KafkaSecurityConfig.Apply(producerConfig, metadata);
 
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        using var producer = new ProducerBuilder<string?, byte[]>(producerConfig).Build();
-
         var key = sanitisedMetadata?.TryGetValue("key", out var k) == true ? k : null;
-        var message = new Message<string?, byte[]>
+
+        // #92: a subject with a schema types the key and the value; a topic
+        // without one takes them as UTF-8 text, as it always has.
+        TypedMessage typed;
+        try
         {
-            Key = key,
-            Value = Encoding.UTF8.GetBytes(payload),
+            typed = await EncodeAsync(endpoint.Value.SchemaRegistryUrl, service, key, payload).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is FormatException or NotSupportedException or InvalidOperationException)
+        {
+            sw.Stop();
+            return new InvokeResult(null, sw.ElapsedMilliseconds, "Error: " + ex.Message, new Dictionary<string, string>());
+        }
+
+        using var producer = new ProducerBuilder<byte[]?, byte[]>(producerConfig).Build();
+        var message = new Message<byte[]?, byte[]>
+        {
+            Key = typed.Key,
+            Value = typed.Value,
             Headers = KafkaRecordHeaders.FromMetadata(sanitisedMetadata),
         };
 
-        DeliveryResult<string?, byte[]> result;
+        DeliveryResult<byte[]?, byte[]> result;
         try
         {
             if (sanitisedMetadata?.TryGetValue("partition", out var partitionStr) == true &&
@@ -258,7 +269,7 @@ public sealed class BowireKafkaProtocol : IBowireProtocol, IBowireStreamSubscrib
                 result = await producer.ProduceAsync(service, message, ct);
             }
         }
-        catch (ProduceException<string?, byte[]> ex)
+        catch (ProduceException<byte[]?, byte[]> ex)
         {
             sw.Stop();
             return new InvokeResult(
@@ -281,10 +292,91 @@ public sealed class BowireKafkaProtocol : IBowireProtocol, IBowireStreamSubscrib
                 partition = result.Partition.Value,
                 offset = result.Offset.Value,
                 bytes = message.Value?.Length ?? 0,
-            }),
+                encoding = typed.Encoding,
+                schemaId = typed.SchemaId,
+            }, s_omitNulls),
             sw.ElapsedMilliseconds,
             "OK",
             responseMeta);
+    }
+
+    private static readonly JsonSerializerOptions s_omitNulls = new()
+    {
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    /// <summary>The key and value of a produce, encoded for the topic's subjects.</summary>
+    private sealed record TypedMessage(byte[]? Key, byte[] Value, string? Encoding, int? SchemaId);
+
+    /// <summary>The key and value schema of a topic; either may be missing.</summary>
+    private sealed record TopicSchemas(
+        Confluent.SchemaRegistry.RegisteredSchema? Key,
+        Confluent.SchemaRegistry.RegisteredSchema? Value);
+
+    /// <summary>
+    /// #92: encode a produce's key and value. Without a registry, or for a
+    /// subject without a schema, they go out as UTF-8 text.
+    /// </summary>
+    private static async Task<TypedMessage> EncodeAsync(string? registryUrl, string topic, string? key, string payload)
+    {
+        var keyBytes = key is null ? null : Encoding.UTF8.GetBytes(key);
+        var valueBytes = Encoding.UTF8.GetBytes(payload);
+        if (registryUrl is not { Length: > 0 }) return new TypedMessage(keyBytes, valueBytes, null, null);
+
+        using var registry = new KafkaSchemaRegistry(registryUrl);
+        Confluent.SchemaRegistry.RegisteredSchema? keySchema, valueSchema;
+        try
+        {
+            keySchema = key is null ? null : await registry.TryGetLatestAsync(topic + "-key").ConfigureAwait(false);
+            valueSchema = await registry.TryGetLatestAsync(topic + "-value").ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            // Sending untyped bytes to a topic whose consumers expect a
+            // schema would break them; say so instead.
+            throw new InvalidOperationException("The Schema Registry at " + registryUrl + " did not answer: " + ex.Message, ex);
+        }
+
+        if (keySchema is not null) keyBytes = EncodeKey(keySchema, key!);
+        if (valueSchema is null) return new TypedMessage(keyBytes, valueBytes, null, null);
+        return new TypedMessage(
+            keyBytes,
+            KafkaTypedValue.Encode(valueSchema, payload),
+            KafkaTypedValue.EncodingName(valueSchema.SchemaType),
+            valueSchema.Id);
+    }
+
+    /// <summary>
+    /// The key arrives as text: <c>42</c> for an int key, <c>order-7</c> for
+    /// a string key. As JSON first, then as a JSON string.
+    /// </summary>
+    private static byte[] EncodeKey(Confluent.SchemaRegistry.RegisteredSchema schema, string key)
+    {
+        if (IsJson(key))
+        {
+            try
+            {
+                return KafkaTypedValue.Encode(schema, key);
+            }
+            catch (FormatException)
+            {
+                // Not this reading of the key; try it as a string.
+            }
+        }
+        return KafkaTypedValue.Encode(schema, JsonSerializer.Serialize(key));
+    }
+
+    private static bool IsJson(string text)
+    {
+        try
+        {
+            using var _ = JsonDocument.Parse(text);
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     /// <inheritdoc />
@@ -406,8 +498,7 @@ public sealed class BowireKafkaProtocol : IBowireProtocol, IBowireStreamSubscrib
     }
 
     private static BowireServiceInfo BuildTopicService(
-        string serverUrl, Confluent.Kafka.TopicMetadata topic,
-        (string? KeyDescription, string? ValueDescription) schema = default)
+        string serverUrl, Confluent.Kafka.TopicMetadata topic, TopicSchemas? schemas = null)
     {
         var description = topic.Error.IsError
             ? "Topic '" + topic.Topic + "' — error: " + topic.Error.Reason
@@ -417,16 +508,15 @@ public sealed class BowireKafkaProtocol : IBowireProtocol, IBowireStreamSubscrib
         // Schema Registry signal — when discovery resolved a key/value
         // schema, append it to the description so the sidebar surfaces
         // it. Schemaless topics get the same description as before.
-        if (schema.KeyDescription is not null || schema.ValueDescription is not null)
+        if (schemas?.Key is not null || schemas?.Value is not null)
         {
-            description += " key=" + (schema.KeyDescription ?? "—")
-                + ", value=" + (schema.ValueDescription ?? "—");
+            description += " key=" + Summary(schemas.Key) + ", value=" + Summary(schemas.Value);
         }
 
         var methods = new List<BowireMethodInfo>
         {
             BuildConsumeMethod(topic.Topic, description),
-            BuildProduceMethod(topic.Topic),
+            BuildProduceMethod(topic.Topic, schemas),
         };
         return new BowireServiceInfo(topic.Topic, "kafka", methods)
         {
@@ -450,20 +540,37 @@ public sealed class BowireKafkaProtocol : IBowireProtocol, IBowireStreamSubscrib
             Description = description,
         };
 
-    private static BowireMethodInfo BuildProduceMethod(string topic) =>
-        new(
+    private static string Summary(Confluent.SchemaRegistry.RegisteredSchema? schema) =>
+        schema is null ? "—" : schema.SchemaType + " v" + schema.Version;
+
+    private static BowireMethodInfo BuildProduceMethod(string topic, TopicSchemas? schemas = null)
+    {
+        // #92: the value schema's fields are the form; the key's schema is
+        // named in the description, since the key travels as metadata.
+        var typedInput = schemas?.Value is { } value ? KafkaTypedValue.Describe(value) : null;
+        var description = "Publish a single message to topic '" + topic +
+                          "'. Set message key and target partition via metadata keys 'key' and 'partition'.";
+        if (schemas?.Value is { } v)
+        {
+            description += " The value is encoded with the subject's " + v.SchemaType + " schema (v" + v.Version + ").";
+        }
+        if (schemas?.Key is { } k)
+        {
+            description += " The key is encoded with the subject's " + k.SchemaType + " schema (v" + k.Version + ").";
+        }
+        return new(
             Name: ProduceMethodName,
             FullName: $"kafka/{topic}/{ProduceMethodName}",
             ClientStreaming: false,
             ServerStreaming: false,
-            InputType: BuildProduceInput(),
+            InputType: typedInput ?? BuildProduceInput(),
             OutputType: BuildProduceOutput(),
             MethodType: "Unary")
         {
             Summary = "Produce to " + topic,
-            Description = "Publish a single message to topic '" + topic +
-                          "'. Set message key and target partition via metadata keys 'key' and 'partition'.",
+            Description = description,
         };
+    }
 
     private static BowireMessageInfo BuildProduceInput() => new(
         "KafkaProduceRequest", "kafka.ProduceRequest",
@@ -482,6 +589,11 @@ public sealed class BowireKafkaProtocol : IBowireProtocol, IBowireStreamSubscrib
             new BowireFieldInfo("partition", 2, "int32", "LABEL_OPTIONAL", false, false, null, null),
             new BowireFieldInfo("offset", 3, "int64", "LABEL_OPTIONAL", false, false, null, null),
             new BowireFieldInfo("bytes", 4, "int32", "LABEL_OPTIONAL", false, false, null, null),
+            new BowireFieldInfo("encoding", 5, "string", "LABEL_OPTIONAL", false, false, null, null)
+            {
+                Description = "'avro' or 'json' when the value was encoded with the subject's schema; absent for UTF-8 text.",
+            },
+            new BowireFieldInfo("schemaId", 6, "int32", "LABEL_OPTIONAL", false, false, null, null),
         ]);
 
     private static BowireMessageInfo BuildConsumeOutput() => new(

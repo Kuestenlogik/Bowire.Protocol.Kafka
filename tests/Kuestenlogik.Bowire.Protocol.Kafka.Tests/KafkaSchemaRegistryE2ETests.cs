@@ -138,6 +138,85 @@ public class KafkaSchemaRegistryE2ETests : IClassFixture<KafkaWithSchemaRegistry
         Assert.Contains("value=", topicService.Description ?? string.Empty, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Produce_TypedValue_IsEncodedWithTheSubjectSchema_AndConsumeDecodesIt()
+    {
+        const string topic = "bowire-sr-typed-produce";
+        await CreateTopicAsync(topic);
+
+        // #92: the subjects carry the schemas; the workbench sends plain JSON.
+        using var schemaRegistryClient = new CachedSchemaRegistryClient(
+            new SchemaRegistryConfig { Url = _fx.SchemaRegistryUrl });
+        var valueId = await schemaRegistryClient.RegisterSchemaAsync(
+            $"{topic}-value", new Confluent.SchemaRegistry.Schema(OrderSchemaJson, SchemaType.Avro));
+        await schemaRegistryClient.RegisterSchemaAsync(
+            $"{topic}-key", new Confluent.SchemaRegistry.Schema("\"string\"", SchemaType.Avro));
+
+        var serverUrl = $"kafka://{_fx.BootstrapServers}?schema-registry={Uri.EscapeDataString(_fx.SchemaRegistryUrl)}";
+        var protocol = new BowireKafkaProtocol();
+        var ct = TestContext.Current.CancellationToken;
+
+        // Discovery describes the produce form with the schema's fields.
+        var services = await protocol.DiscoverAsync(serverUrl, showInternalServices: false, ct);
+        var produce = services.Single(s => s.Name == topic).Methods.Single(m => m.Name == BowireKafkaProtocol.ProduceMethodName);
+        Assert.Equal(["id", "name", "total"], produce.InputType.Fields.Select(f => f.Name));
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(30));
+        await using var subscription = await protocol.SubscribeAsync(
+            serverUrl, topic, BowireKafkaProtocol.ConsumeMethodName, ["{}"], metadata: null, cts.Token);
+
+        var result = await protocol.InvokeAsync(
+            serverUrl, topic, BowireKafkaProtocol.ProduceMethodName,
+            ["""{ "id": 7, "name": "Grace", "total": 12.5 }"""], showInternalServices: false,
+            new Dictionary<string, string> { ["key"] = "order-7" }, cts.Token);
+
+        Assert.Equal("OK", result.Status);
+        using (var produced = JsonDocument.Parse(result.Response!))
+        {
+            Assert.Equal("avro", produced.RootElement.GetProperty("encoding").GetString());
+            Assert.Equal(valueId, produced.RootElement.GetProperty("schemaId").GetInt32());
+        }
+
+        string? frame = null;
+        await foreach (var f in subscription.ReadFramesAsync(cts.Token))
+        {
+            frame = f;
+            break;
+        }
+
+        using var envelope = JsonDocument.Parse(frame!);
+        Assert.Equal("avro", envelope.RootElement.GetProperty("encoding").GetString());
+        using var value = JsonDocument.Parse(envelope.RootElement.GetProperty("value").GetString()!);
+        Assert.Equal(7L, value.RootElement.GetProperty("id").GetInt64());
+        Assert.Equal("Grace", value.RootElement.GetProperty("name").GetString());
+        Assert.Equal(12.5, value.RootElement.GetProperty("total").GetDouble());
+
+        // The key went out in the wire format of its own subject.
+        var key = Convert.FromBase64String(envelope.RootElement.GetProperty("keyBase64").GetString()!);
+        Assert.Equal(0x00, key[0]);
+        Assert.EndsWith("order-7", System.Text.Encoding.UTF8.GetString(key), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Produce_ValueThatDoesNotFitTheSchema_IsRefusedWithTheField()
+    {
+        const string topic = "bowire-sr-typed-refused";
+        await CreateTopicAsync(topic);
+        using var schemaRegistryClient = new CachedSchemaRegistryClient(
+            new SchemaRegistryConfig { Url = _fx.SchemaRegistryUrl });
+        await schemaRegistryClient.RegisterSchemaAsync(
+            $"{topic}-value", new Confluent.SchemaRegistry.Schema(OrderSchemaJson, SchemaType.Avro));
+
+        var serverUrl = $"kafka://{_fx.BootstrapServers}?schema-registry={Uri.EscapeDataString(_fx.SchemaRegistryUrl)}";
+        var result = await new BowireKafkaProtocol().InvokeAsync(
+            serverUrl, topic, BowireKafkaProtocol.ProduceMethodName,
+            ["""{ "id": "seven" }"""], showInternalServices: false, metadata: null, TestContext.Current.CancellationToken);
+
+        Assert.StartsWith("Error:", result.Status, StringComparison.Ordinal);
+        Assert.Contains("$.id", result.Status, StringComparison.Ordinal);
+    }
+
     private async Task CreateTopicAsync(string topic)
     {
         var adminConfig = new AdminClientConfig { BootstrapServers = _fx.BootstrapServers };

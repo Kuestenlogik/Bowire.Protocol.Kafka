@@ -61,7 +61,7 @@ A short-lived `IAdminClient` queries broker metadata. Every non-internal topic s
 | Method    | Kind            | Description |
 |-----------|-----------------|-------------|
 | `consume` | ServerStreaming | Subscribe with a throwaway group id (`<consumerGroupPrefix>-<hex>`), yield one envelope per message |
-| `produce` | Unary           | Publish one message; optional `key` and `partition` via metadata |
+| `produce` | Unary           | Publish one message; optional `key` and `partition` via metadata; typed through the Schema Registry where the topic has a schema |
 
 A synthetic `Cluster` service surfaces broker / topic counts so the sidebar shows "what's there" even before you pick a topic. Internal topics (`__consumer_offsets`, `_schemas`, `_confluent*`) are hidden unless the workbench's internal-services toggle is on.
 
@@ -103,11 +103,20 @@ The `produce` method publishes a single message taken from the first invocation 
 
 | Metadata key | Purpose |
 |--------------|---------|
-| `key` | Message key (UTF-8 string) |
+| `key` | Message key: UTF-8 text, or encoded with the `<topic>-key` subject's schema |
 | `partition` | Target partition number (optional — round-robins when absent) |
 | *any other key* | Sent as a record header, its value as UTF-8 bytes |
 
 Bowire's own markers (keys starting with `__bowire`, among them the security markers below) are never sent as headers.
+
+With `?schema-registry=…` on the URL, a topic whose `<topic>-value` subject has a schema is produced to typed (#92):
+
+- **The form** has the schema's fields. An Avro record or a JSON Schema object gives one field per field or property, with nested records, enums, arrays and maps. Any other top-level schema gives one field, `value`.
+- **The value** is the JSON the form sends. It is encoded with the subject's latest schema and goes out in the registry's wire format: `0x00`, the schema id as four big-endian bytes, then the Avro binary or the compact JSON. Logical types take readable text, e.g. `"19.95"` for a decimal or `"2026-12-08T13:45:00Z"` for a timestamp. Bytes and fixed take base64. A union takes a value of one of its branches, or `{"string": "x"}` to name the branch.
+- **The key** is encoded with the `<topic>-key` subject's schema when there is one. `42` reads as JSON first, `order-7` as a string.
+- **The result** adds `encoding` (`"avro"` or `"json"`) and `schemaId`.
+
+A value that does not fit the schema is refused before anything is sent, and the error names the field (`$.id: expected a 64-bit integer, got "seven".`). So is a value when the registry does not answer: consumers that expect a schema would break on untyped bytes. A topic without a subject still takes its value and key as UTF-8 text. Protobuf subjects are refused for now; #108 adds them.
 
 ## Security
 
@@ -143,6 +152,6 @@ dotnet test --filter "Category!=Docker"   # hermetic only
 
 ## Relationship to the Surgewave plugin
 
-This plugin is the generic Kafka baseline — schema-registry-agnostic, serializer-agnostic, usable against any cluster. The [`Bowire.Protocol.Surgewave`](surgewave.md) plugin layers Surgewave-specific conventions (schema-registry URL resolution, typed payload decoders, Surgewave topic-naming awareness) on top for users inside the Surgewave ecosystem. Run either alone or install both side by side — each registers under its own protocol id (`kafka` vs `surgewave`).
+This plugin is the generic Kafka baseline, usable against any cluster: it speaks the Confluent Schema Registry where one is given and plain bytes where not. The [`Bowire.Protocol.Surgewave`](surgewave.md) plugin layers Surgewave-specific conventions (schema-registry URL resolution, typed payload decoders, Surgewave topic-naming awareness) on top for users inside the Surgewave ecosystem. Run either alone or install both side by side — each registers under its own protocol id (`kafka` vs `surgewave`).
 
 See also: [Surgewave](surgewave.md), [Authentication](../features/authentication.md), [Recording](../features/recording.md).
