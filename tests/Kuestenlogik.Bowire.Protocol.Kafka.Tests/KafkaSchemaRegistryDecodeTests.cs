@@ -62,6 +62,56 @@ public class KafkaSchemaRegistryDecodeTests
         Assert.Equal(19.95, doc.RootElement.GetProperty("total").GetDouble());
     }
 
+    private const string PriceSchemaJson = """
+        {
+          "type": "record",
+          "name": "Price",
+          "namespace": "test",
+          "fields": [
+            { "name": "amount", "type": { "type": "bytes", "logicalType": "decimal", "precision": 10, "scale": 2 } }
+          ]
+        }
+        """;
+
+    [Theory]
+    [InlineData("19.95", "19.95")]
+    [InlineData("-0.05", "-0.05")]
+    [InlineData("1234567.00", "1234567.00")]
+    public async Task TryDecode_AvroDecimal_ReturnsExactInvariantText(string amount, string expected)
+    {
+        // #100: a decimal arrives as Avro.AvroDecimal, whose
+        // IConvertible.ToString(IFormatProvider) calls itself in
+        // Apache.Avro 1.12.2. Before the fix this overflowed the stack and
+        // took the test host down. A comma-decimal culture makes sure the
+        // text does not follow the current culture either.
+        const int schemaId = 7;
+        await using var sr = await FakeSchemaRegistry.StartAsync(new Dictionary<int, (string Type, string Schema)>
+        {
+            [schemaId] = ("AVRO", PriceSchemaJson),
+        }, new Dictionary<string, (int Id, int Version, string Type, string Schema)>());
+
+        var payload = EncodeConfluentAvro(schemaId, PriceSchemaJson, new Dictionary<string, object?>
+        {
+            ["amount"] = new AvroDecimal(decimal.Parse(amount, System.Globalization.CultureInfo.InvariantCulture)),
+        });
+
+        var previous = System.Globalization.CultureInfo.CurrentCulture;
+        System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.GetCultureInfo("de-DE");
+        try
+        {
+            using var registry = new KafkaSchemaRegistry(sr.Url);
+            var json = await registry.TryDecodeAsync(payload);
+
+            Assert.NotNull(json);
+            using var doc = JsonDocument.Parse(json!);
+            Assert.Equal(expected, doc.RootElement.GetProperty("amount").GetString());
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = previous;
+        }
+    }
+
     [Fact]
     public async Task TryDecode_NoMagicByte_ReturnsNull()
     {

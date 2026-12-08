@@ -55,6 +55,12 @@ internal static class AvroValueToJson
                 return (double)f;
             case double d:
                 return d;
+            case Avro.AvroDecimal dec:
+                // #100: never through Convert.ToString. AvroDecimal's
+                // IConvertible.ToString(IFormatProvider) calls itself in
+                // Apache.Avro 1.12.2 and overflows the stack, and its
+                // ToString() follows the current culture.
+                return FormatDecimal(dec);
             case System.Collections.IList list when value is not string:
                 {
                     var arr = new List<object?>();
@@ -72,10 +78,22 @@ internal static class AvroValueToJson
                     return obj;
                 }
             default:
-                // DateTime / decimal / TimeSpan from logical-type
-                // conversions all stringify cleanly via InvariantCulture.
+                // DateTime / TimeSpan / Guid from logical-type conversions
+                // stringify cleanly via InvariantCulture.
                 return Convert.ToString(value, CultureInfo.InvariantCulture);
         }
+    }
+
+    /// <summary>The exact text of <paramref name="value"/> in invariant culture, e.g. <c>-19.95</c>.</summary>
+    internal static string FormatDecimal(Avro.AvroDecimal value)
+    {
+        var digits = System.Numerics.BigInteger.Abs(value.UnscaledValue).ToString(CultureInfo.InvariantCulture);
+        if (value.Scale > 0)
+        {
+            digits = digits.PadLeft(value.Scale + 1, '0');
+            digits = digits[..^value.Scale] + "." + digits[^value.Scale..];
+        }
+        return value.UnscaledValue.Sign < 0 ? "-" + digits : digits;
     }
 
     private static Dictionary<string, object?> RecordToObject(GenericRecord record)
