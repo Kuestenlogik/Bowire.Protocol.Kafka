@@ -24,10 +24,12 @@ A short-lived `IAdminClient` queries broker metadata. Every non-internal topic s
 
 | Method | Kind | Description |
 |--------|------|-------------|
-| `consume` | ServerStreaming | Subscribe with a throwaway group id (`bowire-<hex>`), yield one envelope per message. |
+| `consume` | ServerStreaming | Subscribe with a throwaway group id (`bowire-<hex>`), yield one envelope per message. Each partition starts at its high watermark taken when the consumer is assigned it, so the stream holds every message produced after that, and none from before. |
 | `produce` | Unary | Publish one message; optional `key` and `partition` via metadata. |
 
 A synthetic `Cluster` service surfaces broker / topic counts so the sidebar shows "what's there" even before you pick a topic. Internal topics (`__consumer_offsets`, `_schemas`, `_confluent*`) are hidden unless the workbench's internal-services toggle is on.
+
+A flow step that expects a frame on `consume` subscribes through Bowire's `IBowireStreamSubscriber`: the subscribe returns once the consumer has its partitions, so a message the next step produces is never missed.
 
 ## Consume envelope
 

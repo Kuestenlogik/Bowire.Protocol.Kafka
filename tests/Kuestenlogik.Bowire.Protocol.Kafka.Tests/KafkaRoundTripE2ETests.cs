@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using Confluent.Kafka;
 using Confluent.Kafka.Admin;
+using Kuestenlogik.Bowire;
 using Kuestenlogik.Bowire.Protocol.Kafka;
 
 namespace Kuestenlogik.Bowire.Protocol.Kafka.Tests;
@@ -74,44 +75,12 @@ public class KafkaRoundTripE2ETests : IClassFixture<KafkaContainerFixture>
         Assert.Equal(topic, produceJson.RootElement.GetProperty("topic").GetString());
         Assert.True(produceJson.RootElement.GetProperty("offset").GetInt64() >= 0);
 
-        // 2. Consume from the start of the partition. The plugin's
-        //    consumer config defaults to AutoOffsetReset.Latest, so we
-        //    can't just read what we just produced — instead we override
-        //    the consumer group via a fresh server URL? No — the plugin
-        //    creates a new throwaway group per call. The race is real:
-        //    our produced message could be before the group's "Latest"
-        //    cursor lands. Workaround: produce a marker AFTER subscribe.
-        //
-        //    Easier: spin a parallel consumer-with-a-fresh-group manually
-        //    and re-produce inside the consume loop so we hit the same
-        //    "see what gets produced after subscribe" semantics the
-        //    plugin's consumer expects in real workbench use.
-        var consumeUrl = serverUrl;
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var consumeTask = Task.Run(async () =>
-        {
-            await foreach (var envelope in protocol.InvokeStreamAsync(
-                serverUrl: consumeUrl,
-                service: topic,
-                method: BowireKafkaProtocol.ConsumeMethodName,
-                jsonMessages: ["{}"],
-                showInternalServices: false,
-                metadata: null,
-                ct: cts.Token))
-            {
-                using var doc = JsonDocument.Parse(envelope);
-                if (doc.RootElement.GetProperty("topic").GetString() == topic)
-                {
-                    return envelope;
-                }
-            }
-            return null;
-        }, cts.Token);
-
-        // Give the consumer time to subscribe + join the group before we
-        // produce, so AutoOffsetReset = Latest doesn't cause us to miss
-        // the message.
-        await Task.Delay(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        // 2. Subscribe, then produce: the subscription is in place once
+        //    SubscribeAsync returns (#106), so the message is delivered.
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cts.CancelAfter(TimeSpan.FromSeconds(30));
+        await using var subscription = await protocol.SubscribeAsync(
+            serverUrl, topic, BowireKafkaProtocol.ConsumeMethodName, ["{}"], metadata: null, cts.Token);
 
         await protocol.InvokeAsync(
             serverUrl: serverUrl,
@@ -125,8 +94,7 @@ public class KafkaRoundTripE2ETests : IClassFixture<KafkaContainerFixture>
             },
             ct: TestContext.Current.CancellationToken);
 
-        var receivedEnvelope = await consumeTask;
-        await cts.CancelAsync();
+        var receivedEnvelope = await FirstFrameAsync(subscription, cts.Token);
 
         Assert.NotNull(receivedEnvelope);
         using var receivedDoc = JsonDocument.Parse(receivedEnvelope!);
@@ -134,6 +102,50 @@ public class KafkaRoundTripE2ETests : IClassFixture<KafkaContainerFixture>
         Assert.Equal(topic, root.GetProperty("topic").GetString());
         Assert.Equal("user-99", root.GetProperty("key").GetString());
         Assert.Contains("Grace", root.GetProperty("value").GetString()!, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Subscribe_StartsAtTheHighWatermark()
+    {
+        // What is on the topic before the subscription is not delivered;
+        // what is produced after it returns is (#106).
+        const string topic = "bowire-subscribe-watermark";
+        await CreateTopicAsync(topic);
+
+        var protocol = new BowireKafkaProtocol();
+        var serverUrl = "kafka://" + _kafka.BootstrapServers;
+        await ProduceAsync(protocol, serverUrl, topic, "before");
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cts.CancelAfter(TimeSpan.FromSeconds(30));
+        await using var subscription = await protocol.SubscribeAsync(
+            serverUrl, topic, BowireKafkaProtocol.ConsumeMethodName, ["{}"], metadata: null, cts.Token);
+        await ProduceAsync(protocol, serverUrl, topic, "after");
+
+        var first = await FirstFrameAsync(subscription, cts.Token);
+        Assert.NotNull(first);
+        using var doc = JsonDocument.Parse(first!);
+        Assert.Equal("after", doc.RootElement.GetProperty("key").GetString());
+    }
+
+    private static async Task ProduceAsync(BowireKafkaProtocol protocol, string serverUrl, string topic, string key)
+    {
+        var result = await protocol.InvokeAsync(
+            serverUrl: serverUrl,
+            service: topic,
+            method: BowireKafkaProtocol.ProduceMethodName,
+            jsonMessages: ["""{"marker":true}"""],
+            showInternalServices: false,
+            metadata: new Dictionary<string, string>(StringComparer.Ordinal) { ["key"] = key },
+            ct: TestContext.Current.CancellationToken);
+        Assert.Equal("OK", result.Status);
+    }
+
+    private static async Task<string?> FirstFrameAsync(IBowireStreamSubscription subscription, CancellationToken ct)
+    {
+        await foreach (var frame in subscription.ReadFramesAsync(ct))
+            return frame;
+        return null;
     }
 
     [Fact]
@@ -201,14 +213,5 @@ public class KafkaRoundTripE2ETests : IClassFixture<KafkaContainerFixture>
         {
             // Tests in the same fixture share the broker; idempotent.
         }
-    }
-}
-
-internal static class TaskExtensions
-{
-    public static async Task<T?> WaitOrDefaultAsync<T>(this Task<T?> task, TimeSpan timeout)
-    {
-        var completed = await Task.WhenAny(task, Task.Delay(timeout));
-        return completed == task ? await task : default;
     }
 }

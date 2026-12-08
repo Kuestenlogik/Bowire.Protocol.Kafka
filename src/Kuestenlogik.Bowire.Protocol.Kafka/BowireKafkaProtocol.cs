@@ -43,7 +43,7 @@ namespace Kuestenlogik.Bowire.Protocol.Kafka;
 /// coordinates.
 /// </para>
 /// </remarks>
-public sealed class BowireKafkaProtocol : IBowireProtocol
+public sealed class BowireKafkaProtocol : IBowireProtocol, IBowireStreamSubscriber
 {
     /// <summary>Method name of the streaming consume operation.</summary>
     public const string ConsumeMethodName = "consume";
@@ -294,11 +294,59 @@ public sealed class BowireKafkaProtocol : IBowireProtocol
         Dictionary<string, string>? metadata = null,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
-        var endpoint = KafkaConnection.TryParse(serverUrl);
-        if (endpoint is null) yield break;
+        // The same subscription a flow's stream expectation uses (#106); a
+        // consumer that never takes hold, or a call cancelled before it
+        // did, ends the stream without frames, as it always has.
+        IBowireStreamSubscription? subscription;
+        try
+        {
+            subscription = await SubscribeAsync(serverUrl, service, method, jsonMessages, metadata, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            subscription = null;
+        }
+        catch (KafkaException)
+        {
+            subscription = null;
+        }
+        if (subscription is null) yield break;
 
-        if (!string.Equals(method, ConsumeMethodName, StringComparison.OrdinalIgnoreCase))
-            yield break;
+        await using (subscription.ConfigureAwait(false))
+        {
+            var frames = subscription.ReadFramesAsync(ct).WithCancellation(ct).ConfigureAwait(false);
+            await using var reader = frames.GetAsyncEnumerator();
+            while (true)
+            {
+                bool more;
+                try
+                {
+                    more = await reader.MoveNextAsync();
+                }
+                catch (OperationCanceledException)
+                {
+                    more = false;
+                }
+                if (!more) yield break;
+                yield return reader.Current;
+            }
+        }
+    }
+
+    /// <summary>
+    /// #106: <c>consume</c> as a subscription. It returns once the consumer
+    /// has its partitions, each starting at its high watermark from that
+    /// moment, so every message produced afterwards is in the frames. Other
+    /// methods stream nothing.
+    /// </summary>
+    public async Task<IBowireStreamSubscription> SubscribeAsync(
+        string serverUrl, string service, string method,
+        List<string> jsonMessages, Dictionary<string, string>? metadata = null,
+        CancellationToken ct = default)
+    {
+        var endpoint = KafkaConnection.TryParse(serverUrl);
+        if (endpoint is null || !string.Equals(method, ConsumeMethodName, StringComparison.OrdinalIgnoreCase))
+            return NoFrames.Instance;
 
         var groupId = ConsumerGroupPrefix() + "-" + Guid.NewGuid().ToString("N")[..12];
         var consumerConfig = new ConsumerConfig
@@ -311,38 +359,26 @@ public sealed class BowireKafkaProtocol : IBowireProtocol
         };
         KafkaSecurityConfig.Apply(consumerConfig, metadata);
 
-        using var consumer = new ConsumerBuilder<byte[]?, byte[]>(consumerConfig).Build();
-        consumer.Subscribe(service);
-
-        // Optional Schema Registry — held open for the duration of the
-        // stream so per-message decode pays the HTTP cost only once per
-        // schema id (the registry client caches internally).
-        using var registry = endpoint.Value.SchemaRegistryUrl is { Length: > 0 } srUrl
+        // Optional Schema Registry, held open for the subscription so each
+        // schema id costs one HTTP call (the registry client caches).
+        var registry = endpoint.Value.SchemaRegistryUrl is { Length: > 0 } srUrl
             ? new KafkaSchemaRegistry(srUrl)
             : null;
+        return await KafkaConsumeSubscription.StartAsync(consumerConfig, service, registry, ct).ConfigureAwait(false);
+    }
 
-        try
-        {
-            while (!ct.IsCancellationRequested)
-            {
-                ConsumeResult<byte[]?, byte[]>? result;
-                try
-                {
-                    result = consumer.Consume(TimeSpan.FromMilliseconds(500));
-                }
-                catch (ConsumeException)
-                {
-                    yield break;
-                }
+    /// <summary>The subscription of a method that streams nothing.</summary>
+    private sealed class NoFrames : IBowireStreamSubscription
+    {
+        internal static readonly NoFrames Instance = new();
 
-                if (result is null || result.Message is null) continue;
-                yield return await BuildEnvelopeAsync(result, registry).ConfigureAwait(false);
-            }
-        }
-        finally
+        public async IAsyncEnumerable<string> ReadFramesAsync([EnumeratorCancellation] CancellationToken ct = default)
         {
-            try { consumer.Close(); } catch { /* best-effort */ }
+            await Task.CompletedTask.ConfigureAwait(false);
+            yield break;
         }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     /// <inheritdoc />

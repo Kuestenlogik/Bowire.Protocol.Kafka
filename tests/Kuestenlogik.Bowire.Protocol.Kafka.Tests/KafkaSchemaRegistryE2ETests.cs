@@ -70,29 +70,12 @@ public class KafkaSchemaRegistryE2ETests : IClassFixture<KafkaWithSchemaRegistry
         var serverUrl = $"kafka://{_fx.BootstrapServers}?schema-registry={Uri.EscapeDataString(_fx.SchemaRegistryUrl)}";
         var protocol = new BowireKafkaProtocol();
 
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var consumeTask = Task.Run(async () =>
-        {
-            await foreach (var envelope in protocol.InvokeStreamAsync(
-                serverUrl: serverUrl,
-                service: topic,
-                method: BowireKafkaProtocol.ConsumeMethodName,
-                jsonMessages: ["{}"],
-                showInternalServices: false,
-                metadata: null,
-                ct: cts.Token))
-            {
-                using var doc = JsonDocument.Parse(envelope);
-                if (doc.RootElement.GetProperty("topic").GetString() == topic)
-                    return envelope;
-            }
-            return null;
-        }, cts.Token);
-
-        // Give the consumer time to subscribe + join its group before
-        // we produce so AutoOffsetReset = Latest doesn't drop the
-        // message under the cursor.
-        await Task.Delay(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
+        // Subscribe first: once SubscribeAsync returns the consumer has
+        // its partitions (#106), so the message produced next is delivered.
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cts.CancelAfter(TimeSpan.FromSeconds(30));
+        await using var subscription = await protocol.SubscribeAsync(
+            serverUrl, topic, BowireKafkaProtocol.ConsumeMethodName, ["{}"], metadata: null, cts.Token);
 
         await producer.ProduceAsync(topic, new Message<string, GenericRecord>
         {
@@ -101,8 +84,12 @@ public class KafkaSchemaRegistryE2ETests : IClassFixture<KafkaWithSchemaRegistry
         }, TestContext.Current.CancellationToken);
         producer.Flush(TimeSpan.FromSeconds(5));
 
-        var receivedEnvelope = await consumeTask;
-        await cts.CancelAsync();
+        string? receivedEnvelope = null;
+        await foreach (var frame in subscription.ReadFramesAsync(cts.Token))
+        {
+            receivedEnvelope = frame;
+            break;
+        }
 
         Assert.NotNull(receivedEnvelope);
         using var receivedDoc = JsonDocument.Parse(receivedEnvelope!);
