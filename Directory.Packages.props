@@ -18,6 +18,11 @@
          GenericRecord, which we project to JSON for the Bowire UI. -->
     <PackageVersion Include="Confluent.SchemaRegistry" Version="2.16.0" />
     <PackageVersion Include="Confluent.SchemaRegistry.Serdes.Avro" Version="2.16.0" />
+    <PackageVersion Include="Confluent.SchemaRegistry.Serdes.Protobuf" Version="2.16.0" />
+    <PackageVersion Include="protobuf-net" Version="3.4.51" />
+    <PackageVersion Include="protobuf-net.Reflection" Version="3.4.51" />
+    <PackageVersion Include="Google.Protobuf" Version="3.36.2" />
+    <PackageVersion Include="Grpc.Tools" Version="2.86.0" />
 
     <!-- Test-only -->
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />

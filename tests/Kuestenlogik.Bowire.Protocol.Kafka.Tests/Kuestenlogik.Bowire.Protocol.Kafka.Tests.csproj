@@ -15,9 +15,17 @@
     <PackageReference Include="Kuestenlogik.Bowire" />
     <PackageReference Include="Confluent.Kafka" />
     <PackageReference Include="Confluent.SchemaRegistry.Serdes.Avro" />
+    <!-- #108 - Confluent's own Protobuf serdes, with types generated from
+         Protos/, on the other side of the plugin's Protobuf produce and consume. -->
+    <PackageReference Include="Confluent.SchemaRegistry.Serdes.Protobuf" />
+    <PackageReference Include="Google.Protobuf" />
+    <PackageReference Include="Grpc.Tools" PrivateAssets="all" />
     <PackageReference Include="Testcontainers" />
     <PackageReference Include="Testcontainers.Kafka" />
     <PackageReference Include="Microsoft.Testing.Extensions.CodeCoverage" />
+  </ItemGroup>
+  <ItemGroup>
+    <Protobuf Include="Protos/harbor/v1/*.proto" GrpcServices="None" ProtoRoot="Protos" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\Kuestenlogik.Bowire.Protocol.Kafka\Kuestenlogik.Bowire.Protocol.Kafka.csproj" />

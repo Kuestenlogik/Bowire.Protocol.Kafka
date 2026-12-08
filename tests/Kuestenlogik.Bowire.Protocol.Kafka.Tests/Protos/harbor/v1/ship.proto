@@ -1,0 +1,15 @@
+// Copyright 2026 Küstenlogik
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package harbor.v1;
+
+option csharp_namespace = "Kuestenlogik.Bowire.Protocol.Kafka.Tests.Harbor";
+
+// #108 - a file of its own, so the subject of a message that uses it carries
+// a reference the registry resolves.
+message Ship {
+  string name = 1;
+  double draught = 2;
+}

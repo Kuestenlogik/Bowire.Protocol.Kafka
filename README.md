@@ -52,13 +52,13 @@ Each message arrives as:
 
 `key` / `value` are the UTF-8 decode when the bytes map cleanly; `null` for binary payloads. `keyBase64` / `valueBase64` are always present so the workbench can hex-dump arbitrary payloads (Avro, Protobuf, MessagePack, …). The `encoding` field is always present (nullable) — it's set when the body was decoded through the schema registry, otherwise `null`.
 
-When the URL carries `?schema-registry=…` and the message body is framed in the Confluent wire format (`0x00` magic byte + 4-byte big-endian schema id + payload), the plugin decodes it on the fly and the `value` field carries the JSON projection. Coverage at v0:
+When the URL carries `?schema-registry=…` and the message body is framed in the Confluent wire format (`0x00` magic byte + 4-byte big-endian schema id + payload), the plugin decodes it on the fly and the `value` field carries the JSON projection:
 
-| Confluent schema type | Decoded? | `encoding` tag |
-|-----------------------|----------|----------------|
-| Avro                  | Yes      | `"avro"`       |
-| JSON Schema           | Yes (raw text — same path as Avro) | `"avro"` (v0 — JSON Schema-specific tagging is a follow-up) |
-| Protobuf              | No (falls back to base64) | not set |
+| Confluent schema type | Decoded | `encoding` tag |
+|-----------------------|---------|----------------|
+| Avro                  | Yes     | `"avro"`       |
+| JSON Schema           | Yes (the body is the JSON) | `"json"` |
+| Protobuf              | Yes (the message the indexes name, with its references; proto3 JSON names, enums by name, well-known types in their JSON form) | `"protobuf"` |
 
 Plain UTF-8 / opaque binary stays in the original fallback path — the registry isn't consulted unless the framing prefix is present.
 
@@ -84,12 +84,12 @@ The `produce` method publishes a single message taken from the first invocation 
 
 With `?schema-registry=…` on the URL, a topic whose `<topic>-value` subject has a schema is produced to typed (#92):
 
-- **The form** has the schema's fields. An Avro record or a JSON Schema object gives one field per field or property, with nested records, enums, arrays and maps. Any other top-level schema gives one field, `value`.
-- **The value** is the JSON the form sends. It is encoded with the subject's latest schema and goes out in the registry's wire format: `0x00`, the schema id as four big-endian bytes, then the Avro binary or the compact JSON. Logical types take readable text, e.g. `"19.95"` for a decimal or `"2026-12-08T13:45:00Z"` for a timestamp. Bytes and fixed take base64. A union takes a value of one of its branches, or `{"string": "x"}` to name the branch.
+- **The form** has the schema's fields. An Avro record or a JSON Schema object gives one field per field or property, with nested records, enums, arrays and maps. A Protobuf schema gives the fields of its file's first message, with nested messages, enums, repeated fields and maps; a `Timestamp` or `Duration` is entered as text, a wrapper as its bare value. Any other top-level schema gives one field, `value`.
+- **The value** is the JSON the form sends. It is encoded with the subject's latest schema and goes out in the registry's wire format: `0x00`, the schema id as four big-endian bytes, then the Avro binary, the compact JSON, or the Protobuf message indexes and binary. A Protobuf schema's references (other subjects it imports) are resolved through the registry. Logical types take readable text, e.g. `"19.95"` for a decimal or `"2026-12-08T13:45:00Z"` for a timestamp. Bytes and fixed take base64. A union takes a value of one of its branches, or `{"string": "x"}` to name the branch.
 - **The key** is encoded with the `<topic>-key` subject's schema when there is one. `42` reads as JSON first, `order-7` as a string.
-- **The result** adds `encoding` (`"avro"` or `"json"`) and `schemaId`.
+- **The result** adds `encoding` (`"avro"`, `"json"` or `"protobuf"`) and `schemaId`.
 
-A value that does not fit the schema is refused before anything is sent, and the error names the field (`$.id: expected a 64-bit integer, got "seven".`). So is a value when the registry does not answer: consumers that expect a schema would break on untyped bytes. A topic without a subject still takes its value and key as UTF-8 text. Protobuf subjects are refused for now; #108 adds them.
+A value that does not fit the schema is refused before anything is sent, and the error names the field (`$.id: expected a 64-bit integer, got "seven".`). So is a value when the registry does not answer: consumers that expect a schema would break on untyped bytes. A topic without a subject still takes its value and key as UTF-8 text.
 
 ## Mock replay
 

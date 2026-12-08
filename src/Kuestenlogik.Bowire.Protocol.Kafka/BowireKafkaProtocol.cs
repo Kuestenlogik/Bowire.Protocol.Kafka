@@ -170,10 +170,15 @@ public sealed class BowireKafkaProtocol : IBowireProtocol, IBowireStreamSubscrib
                     if (!showInternalServices && IsInternalTopic(topic.Topic)) continue;
                     var keySchema = await registry.TryGetLatestAsync(topic.Topic + "-key").ConfigureAwait(false);
                     var valueSchema = await registry.TryGetLatestAsync(topic.Topic + "-value").ConfigureAwait(false);
-                    schemaSummaries[topic.Topic] = new TopicSchemas(keySchema, valueSchema);
+                    schemaSummaries[topic.Topic] = new TopicSchemas(keySchema, valueSchema)
+                    {
+                        // #108: a Protobuf value's form, built with the files it imports.
+                        ValueProtobuf = await DescribableProtobufFileAsync(registry, valueSchema).ConfigureAwait(false),
+                    };
                 }
             }
-            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException
+                                           or Confluent.SchemaRegistry.SchemaRegistryException)
             {
                 // Registry unreachable — keep going schemaless.
             }
@@ -309,9 +314,38 @@ public sealed class BowireKafkaProtocol : IBowireProtocol, IBowireStreamSubscrib
     private sealed record TypedMessage(byte[]? Key, byte[] Value, string? Encoding, int? SchemaId);
 
     /// <summary>The key and value schema of a topic; either may be missing.</summary>
+    /// <summary>#108: a Protobuf schema built with its imports; null for any other schema.</summary>
+    private static async Task<Google.Protobuf.Reflection.FileDescriptor?> ProtobufFileAsync(
+        KafkaSchemaRegistry registry, Confluent.SchemaRegistry.RegisteredSchema? schema) =>
+        schema?.SchemaType == Confluent.SchemaRegistry.SchemaType.Protobuf
+            ? await registry.ProtobufFileAsync(schema).ConfigureAwait(false)
+            : null;
+
+    /// <summary>
+    /// For discovery: a schema that does not build leaves its topic without
+    /// a form, as an Avro schema that does not parse does; producing to it
+    /// says why.
+    /// </summary>
+    private static async Task<Google.Protobuf.Reflection.FileDescriptor?> DescribableProtobufFileAsync(
+        KafkaSchemaRegistry registry, Confluent.SchemaRegistry.RegisteredSchema? schema)
+    {
+        try
+        {
+            return await ProtobufFileAsync(registry, schema).ConfigureAwait(false);
+        }
+        catch (FormatException)
+        {
+            return null;
+        }
+    }
+
     private sealed record TopicSchemas(
         Confluent.SchemaRegistry.RegisteredSchema? Key,
-        Confluent.SchemaRegistry.RegisteredSchema? Value);
+        Confluent.SchemaRegistry.RegisteredSchema? Value)
+    {
+        /// <summary>The value schema, built, where it is Protobuf (#108).</summary>
+        public Google.Protobuf.Reflection.FileDescriptor? ValueProtobuf { get; init; }
+    }
 
     /// <summary>
     /// #92: encode a produce's key and value. Without a registry, or for a
@@ -325,23 +359,28 @@ public sealed class BowireKafkaProtocol : IBowireProtocol, IBowireStreamSubscrib
 
         using var registry = new KafkaSchemaRegistry(registryUrl);
         Confluent.SchemaRegistry.RegisteredSchema? keySchema, valueSchema;
+        Google.Protobuf.Reflection.FileDescriptor? keyProtobuf, valueProtobuf;
         try
         {
             keySchema = key is null ? null : await registry.TryGetLatestAsync(topic + "-key").ConfigureAwait(false);
             valueSchema = await registry.TryGetLatestAsync(topic + "-value").ConfigureAwait(false);
+            // #108: a Protobuf schema, built with the files it imports.
+            keyProtobuf = await ProtobufFileAsync(registry, keySchema).ConfigureAwait(false);
+            valueProtobuf = await ProtobufFileAsync(registry, valueSchema).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException
+                                       or Confluent.SchemaRegistry.SchemaRegistryException)
         {
             // Sending untyped bytes to a topic whose consumers expect a
             // schema would break them; say so instead.
             throw new InvalidOperationException("The Schema Registry at " + registryUrl + " did not answer: " + ex.Message, ex);
         }
 
-        if (keySchema is not null) keyBytes = EncodeKey(keySchema, key!);
+        if (keySchema is not null) keyBytes = EncodeKey(keySchema, key!, keyProtobuf);
         if (valueSchema is null) return new TypedMessage(keyBytes, valueBytes, null, null);
         return new TypedMessage(
             keyBytes,
-            KafkaTypedValue.Encode(valueSchema, payload),
+            KafkaTypedValue.Encode(valueSchema, payload, valueProtobuf),
             KafkaTypedValue.EncodingName(valueSchema.SchemaType),
             valueSchema.Id);
     }
@@ -350,20 +389,21 @@ public sealed class BowireKafkaProtocol : IBowireProtocol, IBowireStreamSubscrib
     /// The key arrives as text: <c>42</c> for an int key, <c>order-7</c> for
     /// a string key. As JSON first, then as a JSON string.
     /// </summary>
-    private static byte[] EncodeKey(Confluent.SchemaRegistry.RegisteredSchema schema, string key)
+    private static byte[] EncodeKey(
+        Confluent.SchemaRegistry.RegisteredSchema schema, string key, Google.Protobuf.Reflection.FileDescriptor? protobuf)
     {
         if (IsJson(key))
         {
             try
             {
-                return KafkaTypedValue.Encode(schema, key);
+                return KafkaTypedValue.Encode(schema, key, protobuf);
             }
             catch (FormatException)
             {
                 // Not this reading of the key; try it as a string.
             }
         }
-        return KafkaTypedValue.Encode(schema, JsonSerializer.Serialize(key));
+        return KafkaTypedValue.Encode(schema, JsonSerializer.Serialize(key), protobuf);
     }
 
     private static bool IsJson(string text)
@@ -547,7 +587,7 @@ public sealed class BowireKafkaProtocol : IBowireProtocol, IBowireStreamSubscrib
     {
         // #92: the value schema's fields are the form; the key's schema is
         // named in the description, since the key travels as metadata.
-        var typedInput = schemas?.Value is { } value ? KafkaTypedValue.Describe(value) : null;
+        var typedInput = schemas?.Value is { } value ? KafkaTypedValue.Describe(value, schemas.ValueProtobuf) : null;
         var description = "Publish a single message to topic '" + topic +
                           "'. Set message key and target partition via metadata keys 'key' and 'partition'.";
         if (schemas?.Value is { } v)
@@ -650,8 +690,8 @@ public sealed class BowireKafkaProtocol : IBowireProtocol, IBowireStreamSubscrib
             var decoded = await registry.TryDecodeAsync(valueBytes).ConfigureAwait(false);
             if (decoded is not null)
             {
-                valueText = decoded;
-                encoding = "avro"; // JSON-Schema bodies decode the same way; tagged as Avro for the v0 slice
+                valueText = decoded.Text;
+                encoding = decoded.Encoding;
             }
         }
 

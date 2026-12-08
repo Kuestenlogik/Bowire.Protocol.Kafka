@@ -12,7 +12,8 @@ namespace Kuestenlogik.Bowire.Protocol.Kafka;
 /// #92: a key or value typed by its Schema Registry subject. It describes
 /// the produce form for the schema and encodes the form's JSON in the
 /// registry's wire format: magic byte <c>0x00</c>, the schema id as four
-/// big-endian bytes, then the body.
+/// big-endian bytes, then the body. A Protobuf body starts with the
+/// message indexes (#108).
 /// </summary>
 internal static class KafkaTypedValue
 {
@@ -20,7 +21,12 @@ internal static class KafkaTypedValue
     internal const int PrefixLength = 5;
 
     /// <summary>The form fields for <paramref name="schema"/>, or null where they cannot be read from it.</summary>
-    public static BowireMessageInfo? Describe(RegisteredSchema schema)
+    /// <param name="schema">The subject's schema.</param>
+    /// <param name="protobuf">
+    /// A Protobuf schema, built with the files it imports
+    /// (<see cref="KafkaSchemaRegistry.ProtobufFileAsync"/>).
+    /// </param>
+    public static BowireMessageInfo? Describe(RegisteredSchema schema, Google.Protobuf.Reflection.FileDescriptor? protobuf = null)
     {
         try
         {
@@ -28,28 +34,42 @@ internal static class KafkaTypedValue
             {
                 SchemaType.Avro => AvroSchemaFields.Describe(Avro.Schema.Parse(schema.SchemaString)),
                 SchemaType.Json => JsonSchemaFields.Describe(schema.SchemaString),
+                SchemaType.Protobuf => protobuf is null ? null : ProtobufSchemaFields.Describe(ProduceMessage(protobuf)),
                 _ => null,
             };
         }
-        catch (Exception ex) when (ex is Avro.AvroException or JsonException)
+        catch (Exception ex) when (ex is Avro.AvroException or JsonException or FormatException)
         {
             return null;
         }
     }
 
     /// <summary>
+    /// #108: the message a produce builds, the file's first, as a producer of
+    /// a generated type for it would. Its message indexes are <c>[0]</c>.
+    /// </summary>
+    internal static Google.Protobuf.Reflection.MessageDescriptor ProduceMessage(
+        Google.Protobuf.Reflection.FileDescriptor file) =>
+        file.MessageTypes.Count > 0
+            ? file.MessageTypes[0]
+            : throw new FormatException("The topic's Protobuf schema declares no message.");
+
+    /// <summary>
     /// Encode <paramref name="json"/> for <paramref name="schema"/>. A
     /// <see cref="FormatException"/> says what does not fit the schema, a
     /// <see cref="NotSupportedException"/> that its type cannot be produced yet.
     /// </summary>
-    public static byte[] Encode(RegisteredSchema schema, string json)
+    public static byte[] Encode(RegisteredSchema schema, string json, Google.Protobuf.Reflection.FileDescriptor? protobuf = null)
     {
         byte[] body = schema.SchemaType switch
         {
             SchemaType.Avro => EncodeAvro(schema.SchemaString, json),
             SchemaType.Json => EncodeJson(schema.SchemaString, json),
+            SchemaType.Protobuf => EncodeProtobuf(
+                protobuf ?? throw new ArgumentException("A Protobuf schema is encoded with its built file.", nameof(protobuf)),
+                json),
             _ => throw new NotSupportedException(
-                $"Producing to a subject with a {schema.SchemaType} schema is not supported yet; Avro and JSON Schema are."),
+                $"Producing to a subject with a {schema.SchemaType} schema is not supported."),
         };
         var framed = new byte[PrefixLength + body.Length];
         BinaryPrimitives.WriteInt32BigEndian(framed.AsSpan(1, 4), schema.Id);
@@ -76,6 +96,16 @@ internal static class KafkaTypedValue
         {
             throw new FormatException("The topic's Avro schema cannot be read: " + ex.Message, ex);
         }
+    }
+
+    /// <summary>A Protobuf body: the message indexes, then the message.</summary>
+    private static byte[] EncodeProtobuf(Google.Protobuf.Reflection.FileDescriptor file, string json)
+    {
+        var message = ProduceMessage(file);
+        using var body = new MemoryStream();
+        ProtobufMessageIndexes.Write(body, ProtobufMessageIndexes.Of(message));
+        body.Write(ProtobufJsonCodec.Encode(json, message));
+        return body.ToArray();
     }
 
     /// <summary>JSON Schema bodies are the JSON itself, compact.</summary>

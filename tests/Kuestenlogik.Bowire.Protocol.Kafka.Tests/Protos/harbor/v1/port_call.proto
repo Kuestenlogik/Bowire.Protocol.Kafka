@@ -1,0 +1,28 @@
+// Copyright 2026 Küstenlogik
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package harbor.v1;
+
+option csharp_namespace = "Kuestenlogik.Bowire.Protocol.Kafka.Tests.Harbor";
+
+import "google/protobuf/timestamp.proto";
+import "harbor/v1/ship.proto";
+
+// #108 - produced and consumed by Confluent's Protobuf serdes on one side
+// and by the Bowire plugin on the other.
+message PortCall {
+  int64 ship_id = 1;
+  Status status = 2;
+  google.protobuf.Timestamp eta = 3;
+  Ship ship = 4;
+  repeated string tags = 5;
+  map<string, int32> cargo = 6;
+
+  enum Status {
+    SCHEDULED = 0;
+    ARRIVED = 1;
+    DEPARTED = 2;
+  }
+}

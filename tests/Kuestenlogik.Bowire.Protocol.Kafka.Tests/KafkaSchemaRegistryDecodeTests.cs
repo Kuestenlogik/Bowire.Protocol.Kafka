@@ -53,10 +53,11 @@ public class KafkaSchemaRegistryDecodeTests
         });
 
         using var registry = new KafkaSchemaRegistry(sr.Url);
-        var json = await registry.TryDecodeAsync(payload);
+        var decoded = await registry.TryDecodeAsync(payload);
 
-        Assert.NotNull(json);
-        using var doc = JsonDocument.Parse(json!);
+        Assert.NotNull(decoded);
+        Assert.Equal("avro", decoded.Encoding);
+        using var doc = JsonDocument.Parse(decoded.Text);
         Assert.Equal(42L, doc.RootElement.GetProperty("id").GetInt64());
         Assert.Equal("Ada", doc.RootElement.GetProperty("name").GetString());
         Assert.Equal(19.95, doc.RootElement.GetProperty("total").GetDouble());
@@ -100,16 +101,36 @@ public class KafkaSchemaRegistryDecodeTests
         try
         {
             using var registry = new KafkaSchemaRegistry(sr.Url);
-            var json = await registry.TryDecodeAsync(payload);
+            var decoded = await registry.TryDecodeAsync(payload);
 
-            Assert.NotNull(json);
-            using var doc = JsonDocument.Parse(json!);
+            Assert.NotNull(decoded);
+            using var doc = JsonDocument.Parse(decoded.Text);
             Assert.Equal(expected, doc.RootElement.GetProperty("amount").GetString());
         }
         finally
         {
             System.Globalization.CultureInfo.CurrentCulture = previous;
         }
+    }
+
+    [Fact]
+    public async Task TryDecode_JsonSchema_Is_Tagged_Json()
+    {
+        // #108: the consumed envelope's encoding is the subject's schema
+        // type; JSON Schema bodies used to be tagged "avro".
+        await using var sr = await FakeSchemaRegistry.StartAsync(new Dictionary<int, (string Type, string Schema)>
+        {
+            [43] = ("JSON", """{"type":"object","properties":{"id":{"type":"integer"}}}"""),
+        }, new Dictionary<string, (int Id, int Version, string Type, string Schema)>());
+
+        byte[] payload = [0x00, 0x00, 0x00, 0x00, 43, .. Encoding.UTF8.GetBytes("""{"id":7}""")];
+
+        using var registry = new KafkaSchemaRegistry(sr.Url);
+        var decoded = await registry.TryDecodeAsync(payload);
+
+        Assert.NotNull(decoded);
+        Assert.Equal("json", decoded.Encoding);
+        Assert.Equal("""{"id":7}""", decoded.Text);
     }
 
     [Fact]

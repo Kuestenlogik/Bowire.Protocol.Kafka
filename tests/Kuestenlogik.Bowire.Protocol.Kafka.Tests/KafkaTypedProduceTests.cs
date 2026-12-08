@@ -158,16 +158,6 @@ public class KafkaTypedProduceTests
     }
 
     [Fact]
-    public void Protobuf_Is_Refused_With_A_Reason()
-    {
-        var registered = Registered("syntax = \"proto3\"; message M { int32 a = 1; }", SchemaType.Protobuf);
-
-        Assert.Null(KafkaTypedValue.Describe(registered));
-        var ex = Assert.Throws<NotSupportedException>(() => KafkaTypedValue.Encode(registered, "{}"));
-        Assert.Contains("Protobuf", ex.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void Encoded_Avro_Reads_Back_As_The_Json_Consume_Shows()
     {
         const string schema = """

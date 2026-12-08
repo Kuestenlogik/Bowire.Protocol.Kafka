@@ -20,6 +20,15 @@
     <PackageReference Include="Confluent.Kafka" />
     <PackageReference Include="Confluent.SchemaRegistry" />
     <PackageReference Include="Confluent.SchemaRegistry.Serdes.Avro" />
+    <!-- #108 - Protobuf subjects: protobuf-net.Reflection parses the registry's
+         .proto text (as Confluent's own Protobuf serdes does), Google.Protobuf
+         builds the descriptors. The alias keeps protobuf-net's descriptor types,
+         which share Google.Protobuf.Reflection's namespace, apart; and they do
+         not reach a consumer's compile (only its runtime), where they would
+         clash with Google.Protobuf's. -->
+    <PackageReference Include="protobuf-net.Reflection" Aliases="pbnet" PrivateAssets="compile" />
+    <PackageReference Include="protobuf-net" />
+    <PackageReference Include="Google.Protobuf" />
   </ItemGroup>
 
 </Project>

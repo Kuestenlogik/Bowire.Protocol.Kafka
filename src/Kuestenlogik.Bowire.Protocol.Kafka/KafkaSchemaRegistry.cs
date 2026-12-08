@@ -70,7 +70,7 @@ internal sealed class KafkaSchemaRegistry : IDisposable
     /// carry the framing prefix at all (plain UTF-8 / opaque binary), so
     /// the caller can fall back to UTF-8 + base64 rendering.
     /// </summary>
-    public async Task<string?> TryDecodeAsync(byte[]? payload)
+    public async Task<KafkaDecodedValue?> TryDecodeAsync(byte[]? payload)
     {
         if (payload is null || payload.Length < 5) return null;
         if (payload[0] != 0x00) return null;
@@ -81,17 +81,90 @@ internal sealed class KafkaSchemaRegistry : IDisposable
         var schema = await TryGetByIdAsync(schemaId).ConfigureAwait(false);
         if (schema is null) return null;
 
-        return schema.SchemaType switch
+        var text = schema.SchemaType switch
         {
-            // JSON Schema and Protobuf payloads aren't decoded here yet —
-            // returning the raw body as UTF-8 lets the workbench at least
-            // surface human-readable JSON Schema payloads cleanly. Avro
-            // is the priority for the first slice; the other two are
-            // straightforward extensions.
             SchemaType.Json => DecodeJsonBody(body),
             SchemaType.Avro => DecodeAvroBody(body, schema.SchemaString),
+            SchemaType.Protobuf => await DecodeProtobufBodyAsync(body, schema).ConfigureAwait(false),
             _ => null,
         };
+        return text is null ? null : new KafkaDecodedValue(text, KafkaTypedValue.EncodingName(schema.SchemaType));
+    }
+
+    /// <summary>The built Protobuf schema per id, so a consumed message does not build it again.</summary>
+    private readonly ConcurrentDictionary<int, Google.Protobuf.Reflection.FileDescriptor> _protobufById = new();
+
+    /// <summary>
+    /// #108: a Protobuf subject's schema with the files it imports, built.
+    /// The registry's own descriptor of each (<c>format=serialized</c>) is
+    /// taken where it gives one; the <c>.proto</c> text is compiled where not.
+    /// </summary>
+    /// <exception cref="FormatException">A schema that neither builds nor compiles.</exception>
+    public async Task<Google.Protobuf.Reflection.FileDescriptor> ProtobufFileAsync(RegisteredSchema schema)
+    {
+        ArgumentNullException.ThrowIfNull(schema);
+        if (_protobufById.TryGetValue(schema.Id, out var file)) return file;
+        try
+        {
+            var imports = new Dictionary<string, Google.Protobuf.Reflection.FileDescriptorProto>(StringComparer.Ordinal);
+            await AddDescriptorImportsAsync(schema, imports).ConfigureAwait(false);
+            file = ProtobufSchemaCompiler.Build(await DescriptorAsync(schema.Id).ConfigureAwait(false), imports);
+        }
+        catch (Exception ex) when (ex is SchemaRegistryException or FormatException
+                                       or Google.Protobuf.InvalidProtocolBufferException)
+        {
+            var imports = new Dictionary<string, string>(StringComparer.Ordinal);
+            await AddTextImportsAsync(schema, imports).ConfigureAwait(false);
+            file = ProtobufSchemaCompiler.Compile(schema.SchemaString, imports);
+        }
+        _protobufById[schema.Id] = file;
+        return file;
+    }
+
+    /// <summary>The registry's descriptor of a Protobuf schema.</summary>
+    private async Task<Google.Protobuf.Reflection.FileDescriptorProto> DescriptorAsync(int id)
+    {
+        var serialized = await _client.GetSchemaAsync(id, "serialized").ConfigureAwait(false);
+        return Google.Protobuf.Reflection.FileDescriptorProto.Parser.ParseFrom(Convert.FromBase64String(serialized.SchemaString));
+    }
+
+    private async Task AddDescriptorImportsAsync(
+        Schema schema, Dictionary<string, Google.Protobuf.Reflection.FileDescriptorProto> imports)
+    {
+        foreach (var reference in schema.References ?? [])
+        {
+            if (imports.ContainsKey(reference.Name)) continue;
+            var referenced = await _client.GetRegisteredSchemaAsync(reference.Subject, reference.Version).ConfigureAwait(false);
+            imports[reference.Name] = await DescriptorAsync(referenced.Id).ConfigureAwait(false);
+            await AddDescriptorImportsAsync(referenced, imports).ConfigureAwait(false);
+        }
+    }
+
+    private async Task AddTextImportsAsync(Schema schema, Dictionary<string, string> imports)
+    {
+        foreach (var reference in schema.References ?? [])
+        {
+            if (imports.ContainsKey(reference.Name)) continue;
+            var referenced = await _client.GetRegisteredSchemaAsync(reference.Subject, reference.Version).ConfigureAwait(false);
+            imports[reference.Name] = referenced.SchemaString;
+            await AddTextImportsAsync(referenced, imports).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<string?> DecodeProtobufBodyAsync(byte[] body, RegisteredSchema schema)
+    {
+        try
+        {
+            var file = await ProtobufFileAsync(schema).ConfigureAwait(false);
+            var (indexes, length) = ProtobufMessageIndexes.Read(body);
+            return ProtobufJsonCodec.Decode(body.AsSpan(length), ProtobufMessageIndexes.Resolve(file, indexes));
+        }
+        catch (Exception ex) when (ex is FormatException or Google.Protobuf.InvalidProtocolBufferException or SchemaRegistryException)
+        {
+            // Bytes that do not read as the schema says: the caller shows
+            // them as text or base64, as for a schemaless topic.
+            return null;
+        }
     }
 
     private async Task<RegisteredSchema?> TryGetByIdAsync(int schemaId)
@@ -145,3 +218,6 @@ internal sealed class KafkaSchemaRegistry : IDisposable
 
     public void Dispose() => _client.Dispose();
 }
+
+/// <summary>A consumed value decoded with its subject's schema, and the encoding it was in.</summary>
+internal sealed record KafkaDecodedValue(string Text, string Encoding);
