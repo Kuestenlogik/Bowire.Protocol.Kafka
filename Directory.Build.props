@@ -59,9 +59,9 @@
          pipeline carries it. Only bump this when the next target
          major/minor changes — per-release patch bumps happen on the
          git tag, not here. -->
-    <Version>1.0.31-dev</Version>
-    <AssemblyVersion>1.0.31</AssemblyVersion>
-    <FileVersion>1.0.31</FileVersion>
+    <Version>1.0.32-dev</Version>
+    <AssemblyVersion>1.0.32</AssemblyVersion>
+    <FileVersion>1.0.32</FileVersion>
   </PropertyGroup>
 
   <PropertyGroup Condition="$(MSBuildProjectName.StartsWith('Kuestenlogik.Bowire.Protocol.'))">
