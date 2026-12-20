@@ -20,7 +20,7 @@
     <PackageVersion Include="Confluent.SchemaRegistry.Serdes.Avro" Version="2.16.0" />
     <PackageVersion Include="Confluent.SchemaRegistry.Serdes.Protobuf" Version="2.16.0" />
     <PackageVersion Include="protobuf-net" Version="3.4.68" />
-    <PackageVersion Include="protobuf-net.Reflection" Version="3.4.51" />
+    <PackageVersion Include="protobuf-net.Reflection" Version="3.4.68" />
     <PackageVersion Include="Google.Protobuf" Version="3.37.1" />
     <PackageVersion Include="Grpc.Tools" Version="2.86.0" />
 
